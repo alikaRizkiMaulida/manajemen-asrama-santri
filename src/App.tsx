@@ -25,6 +25,7 @@ import { LoginView } from './components/LoginView';
 import { PerizinanSection } from './components/PerizinanSection';
 import { LaporanResmiModal, SuratIzinModal } from './components/PrintModals';
 import { SantriUsersSection } from './components/SantriUsersSection';
+import { readApiJson } from './utils/api';
 import { labelRole } from './utils/format';
 
 type TabKey = 'dashboard' | 'kamar' | 'perizinan' | 'kebersihan' | 'santri';
@@ -62,6 +63,8 @@ export default function App() {
     adminPasswordClaimed: true,
     demoSwitchEnabled: true,
   });
+  const [serverError, setServerError] = useState('');
+  const [checkingServer, setCheckingServer] = useState(true);
 
   const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
@@ -92,21 +95,41 @@ export default function App() {
     }
   }, [darkMode]);
 
-  useEffect(() => {
-    fetch('/api/auth/status')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data && typeof data.adminPasswordClaimed === 'boolean') {
-          setAuthStatus({
-            adminPasswordClaimed: data.adminPasswordClaimed,
-            demoSwitchEnabled: data.demoSwitchEnabled !== false,
-          });
-        }
-      })
-      .catch(() => {
-        // Ignore transient status fetch failure
-      });
+  const checkServerStatus = useCallback(async () => {
+    setCheckingServer(true);
+    setServerError('');
+    try {
+      const res = await fetch('/api/auth/status');
+      const { ok, data } = await readApiJson<{
+        adminPasswordClaimed?: boolean;
+        demoSwitchEnabled?: boolean;
+      }>(res);
+
+      if (!ok) {
+        setServerError(
+          data.error || `Server API bermasalah (HTTP ${res.status}). Periksa koneksi Neon & Vercel.`
+        );
+        return;
+      }
+
+      if (typeof data.adminPasswordClaimed === 'boolean') {
+        setAuthStatus({
+          adminPasswordClaimed: data.adminPasswordClaimed,
+          demoSwitchEnabled: data.demoSwitchEnabled !== false,
+        });
+      }
+    } catch {
+      setServerError(
+        'Tidak dapat menghubungi server /api. Pastikan aplikasi dan Vercel Functions sudah ter-deploy dengan benar.'
+      );
+    } finally {
+      setCheckingServer(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void checkServerStatus();
+  }, [checkServerStatus]);
 
   const showToast = useCallback((msg: string, type: 'success' | 'error' = 'success') => {
     setToast({ msg, type });
@@ -148,18 +171,20 @@ export default function App() {
         requests.push(apiFetch('/api/users'));
       }
       const responses = await Promise.all(requests);
-      if (responses.some((r) => !r.ok)) {
-        throw new Error('Sebagian data gagal dimuat dari server.');
+      const parsed = await Promise.all(responses.map((r) => readApiJson(r)));
+      const failed = parsed.find((p) => !p.ok);
+      if (failed) {
+        throw new Error(failed.data.error || 'Sebagian data gagal dimuat dari server.');
       }
-      const [statsData, kamarData, santriData, izinData, logsData, usersData] = await Promise.all(
-        responses.map((r) => r.json())
+      const [statsData, kamarData, santriData, izinData, logsData, usersData] = parsed.map(
+        (p) => p.data
       );
-      setStats(statsData);
-      setKamarList(kamarData);
-      setSantriList(santriData);
-      setIzinList(izinData);
-      setLogsList(logsData);
-      setUsersList(Array.isArray(usersData) ? usersData : []);
+      setStats(statsData as DashboardStats);
+      setKamarList(kamarData as unknown as KamarAsrama[]);
+      setSantriList(santriData as unknown as Santri[]);
+      setIzinList(izinData as unknown as PerizinanAsrama[]);
+      setLogsList(logsData as unknown as LogKebersihanDisiplin[]);
+      setUsersList(Array.isArray(usersData) ? (usersData as AuthUser[]) : []);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Gagal memuat data asrama.');
     } finally {
@@ -202,6 +227,9 @@ export default function App() {
         onToggleDark={() => setDarkMode((v) => !v)}
         adminPasswordClaimed={authStatus.adminPasswordClaimed}
         demoSwitchEnabled={authStatus.demoSwitchEnabled}
+        serverError={serverError}
+        checkingServer={checkingServer}
+        onRetryConnection={() => void checkServerStatus()}
         onAuthSuccess={handleAuthSuccess}
       />
     );

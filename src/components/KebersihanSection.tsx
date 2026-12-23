@@ -7,6 +7,7 @@ import type {
   LogKebersihanDisiplin,
   Santri,
 } from '../types';
+import { readApiJson } from '../utils/api';
 import { labelJenisLog } from '../utils/format';
 
 interface KebersihanSectionProps {
@@ -80,28 +81,34 @@ export function KebersihanSection({
         method: 'POST',
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal menyimpan penilaian.', 'error');
         return;
       }
       onToast('Catatan kebersihan/disiplin berhasil disimpan.');
       setShowForm(false);
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menyimpan catatan.', 'error');
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleDelete(id: number) {
-    const res = await apiFetch(`/api/kebersihan/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok) {
-      onToast(data.error || 'Gagal menghapus log.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/kebersihan/${id}`, { method: 'DELETE' });
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
+        onToast(data.error || 'Gagal menghapus log.', 'error');
+        return;
+      }
+      onToast('Log berhasil dihapus.');
+      await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menghapus log.', 'error');
     }
-    onToast('Log berhasil dihapus.');
-    await onRefresh();
   }
 
   return (

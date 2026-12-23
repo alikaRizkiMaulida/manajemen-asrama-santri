@@ -15,6 +15,7 @@ import type {
   Santri,
   StatusIzin,
 } from '../types';
+import { readApiJson } from '../utils/api';
 import {
   buildWaUrl,
   formatTanggalWaktu,
@@ -93,8 +94,8 @@ export function PerizinanSection({
           santri_id: Number(formState.santri_id),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal mengajukan perizinan.', 'error');
         return;
       }
@@ -105,41 +106,51 @@ export function PerizinanSection({
       );
       setShowForm(false);
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat mengajukan izin.', 'error');
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleUpdateStatus(item: PerizinanAsrama, statusBaru: StatusIzin) {
-    const res = await apiFetch(`/api/izin/${item.id}/status`, {
-      method: 'PATCH',
-      body: JSON.stringify({ status_izin: statusBaru }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      onToast(data.error || 'Gagal memperbarui status izin.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/izin/${item.id}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status_izin: statusBaru }),
+      });
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
+        onToast(data.error || 'Gagal memperbarui status izin.', 'error');
+        return;
+      }
+      const labels: Record<StatusIzin, string> = {
+        menunggu: 'dikembalikan ke antrean',
+        disetujui: 'disetujui & status santri diperbarui',
+        selesai: 'ditandai sudah kembali ke asrama',
+        terlambat: 'ditandai terlambat kembali',
+        ditolak: 'ditolak',
+      };
+      onToast(`Izin ${item.nama_santri} ${labels[statusBaru]}.`);
+      await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat memperbarui izin.', 'error');
     }
-    const labels: Record<StatusIzin, string> = {
-      menunggu: 'dikembalikan ke antrean',
-      disetujui: 'disetujui & status santri diperbarui',
-      selesai: 'ditandai sudah kembali ke asrama',
-      terlambat: 'ditandai terlambat kembali',
-      ditolak: 'ditolak',
-    };
-    onToast(`Izin ${item.nama_santri} ${labels[statusBaru]}.`);
-    await onRefresh();
   }
 
   async function handleDeleteIzin(item: PerizinanAsrama) {
-    const res = await apiFetch(`/api/izin/${item.id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok) {
-      onToast(data.error || 'Gagal menghapus izin.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/izin/${item.id}`, { method: 'DELETE' });
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
+        onToast(data.error || 'Gagal menghapus izin.', 'error');
+        return;
+      }
+      onToast('Data perizinan dihapus.');
+      await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menghapus izin.', 'error');
     }
-    onToast('Data perizinan dihapus.');
-    await onRefresh();
   }
 
   function makeWaMessage(item: PerizinanAsrama): string {

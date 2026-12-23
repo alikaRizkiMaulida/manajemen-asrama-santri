@@ -17,7 +17,7 @@ interface DbUser {
   password_hash: string;
   nama_lengkap: string;
   role: UserRole;
-  created_at: string;
+  created_at: string | Date;
 }
 
 interface JadwalPiketItem {
@@ -39,12 +39,70 @@ const VALID_STATUS_IZIN = new Set<StatusIzin>(['menunggu', 'disetujui', 'selesai
 const VALID_JENIS_LOG = new Set<JenisLog>(['kebersihan', 'pelanggaran', 'prestasi_kamar']);
 const ALLOWED_DAYS = new Set(['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Ahad']);
 
-function getSql() {
-  const url = process.env.DATABASE_URL?.trim();
-  if (!url) {
-    return null;
+let cachedUrl: string | null = null;
+let cachedSql: SqlClient | null = null;
+
+function detectDatabaseEnv(): { url: string | null; source: string; invalidFormat?: string } {
+  const candidates: Array<[string, string | undefined]> = [
+    ['DATABASE_URL', process.env.DATABASE_URL],
+    ['NEON_DATABASE_URL', process.env.NEON_DATABASE_URL],
+    ['POSTGRES_URL', process.env.POSTGRES_URL],
+    ['POSTGRES_PRISMA_URL', process.env.POSTGRES_PRISMA_URL],
+  ];
+
+  for (const [name, raw] of candidates) {
+    if (!raw || !raw.trim()) continue;
+    let url = raw.trim();
+    if (url.toLowerCase().startsWith('psql ')) {
+      url = url.slice(5).trim();
+    }
+    if (
+      (url.startsWith('"') && url.endsWith('"')) ||
+      (url.startsWith("'") && url.endsWith("'"))
+    ) {
+      url = url.slice(1, -1).trim();
+    }
+    if (!url) continue;
+    if (!/^postgres(ql)?:\/\//i.test(url) || url.includes('ep-example')) {
+      return {
+        url: null,
+        source: name,
+        invalidFormat: `${name} terdeteksi, namun formatnya belum berupa connection string Neon yang valid (harus diawali postgresql://... dan bukan contoh placeholder).`,
+      };
+    }
+    return { url, source: name };
   }
-  return neon(url);
+  return { url: null, source: 'none' };
+}
+
+function getSql(): SqlClient | null {
+  const { url } = detectDatabaseEnv();
+  if (!url) return null;
+  if (cachedSql && cachedUrl === url) return cachedSql;
+  cachedUrl = url;
+  cachedSql = neon(url);
+  return cachedSql;
+}
+
+function classifyDbError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes('password authentication failed')) {
+    return 'Autentikasi database Neon gagal (password/user pada DATABASE_URL tidak cocok). Salin ulang connection string dari dashboard Neon lalu Redeploy.';
+  }
+  if (lower.includes('enotfound') || lower.includes('getaddrinfo') || lower.includes('fetch failed')) {
+    return 'Host server Neon tidak dapat dijangkau dari Vercel. Periksa hostname pada DATABASE_URL dan status region Neon Anda.';
+  }
+  if (lower.includes('does not exist') && lower.includes('database')) {
+    return 'Nama database pada DATABASE_URL tidak ditemukan di project Neon Anda.';
+  }
+  if (lower.includes('ssl') || lower.includes('certificate')) {
+    return 'Koneksi SSL ke Neon gagal. Pastikan DATABASE_URL menyertakan ?sslmode=require.';
+  }
+  if (lower.includes('invalid') && lower.includes('url')) {
+    return 'Format DATABASE_URL tidak valid. Pastikan tidak ada spasi berlebih atau tanda kutip pada Environment Variables Vercel.';
+  }
+  return 'Gagal terhubung ke database Neon. Periksa DATABASE_URL di Vercel Environment Variables lalu Redeploy.';
 }
 
 function hashPassword(password: string): string {
@@ -94,6 +152,27 @@ function isValidWaNumber(phone: string): boolean {
   return digits.length >= 9 && digits.length <= 15;
 }
 
+function toIsoSafe(val: unknown): string | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val.toISOString();
+  }
+  const str = String(val).trim();
+  if (!str) return null;
+  const d = new Date(str);
+  return Number.isNaN(d.getTime()) ? str : d.toISOString();
+}
+
+function toDateOnlySafe(val: unknown): string {
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? '' : val.toISOString().slice(0, 10);
+  }
+  const str = String(val ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10);
+  const d = new Date(str);
+  return Number.isNaN(d.getTime()) ? str.slice(0, 10) : d.toISOString().slice(0, 10);
+}
+
 function csvSafeCell(value: unknown): string {
   const str = String(value ?? '');
   const trimmed = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
@@ -106,7 +185,7 @@ function sanitizeUser(u: DbUser) {
     username: u.username,
     nama_lengkap: u.nama_lengkap,
     role: u.role,
-    created_at: u.created_at,
+    created_at: toIsoSafe(u.created_at) ?? new Date().toISOString(),
   };
 }
 
@@ -123,11 +202,18 @@ function defaultPiket(names: string[]): JadwalPiketItem[] {
   ];
 }
 
-function computeEffectiveStatusIzin(status: string, batasKembali: string, kembaliAktual: string | null): StatusIzin {
+function computeEffectiveStatusIzin(
+  status: string,
+  batasKembali: unknown,
+  kembaliAktual: unknown
+): StatusIzin {
+  const batasIso = toIsoSafe(batasKembali);
+  const kembaliIso = toIsoSafe(kembaliAktual);
   if (
     status === 'disetujui' &&
-    !kembaliAktual &&
-    new Date(batasKembali).getTime() < Date.now()
+    !kembaliIso &&
+    batasIso &&
+    new Date(batasIso).getTime() < Date.now()
   ) {
     return 'terlambat';
   }
@@ -135,91 +221,142 @@ function computeEffectiveStatusIzin(status: string, batasKembali: string, kembal
 }
 
 let dbReadyPromise: Promise<void> | null = null;
+let dbReadyUrl: string | null = null;
 
 async function ensureDbReady(sql: SqlClient): Promise<void> {
-  if (!dbReadyPromise) {
+  const currentUrl = detectDatabaseEnv().url;
+  if (!dbReadyPromise || dbReadyUrl !== currentUrl) {
+    dbReadyUrl = currentUrl;
     dbReadyPromise = (async () => {
-      // Ensure core tables exist (idempotent)
-      await sql`
-        CREATE TABLE IF NOT EXISTS users (
-          id SERIAL PRIMARY KEY,
-          username VARCHAR(64) UNIQUE NOT NULL,
-          password_hash TEXT NOT NULL,
-          nama_lengkap VARCHAR(120) NOT NULL,
-          role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'musyrif', 'kepsek', 'ortu')),
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
+      // Fast 1-roundtrip schema probe (avoids slow cold-start DDL when schema.sql already ran)
+      const [probe] = await sql`
+        SELECT
+          to_regclass('public.users') IS NOT NULL AS has_users,
+          to_regclass('public.user_sessions') IS NOT NULL AS has_sessions,
+          to_regclass('public.kamar_asrama') IS NOT NULL AS has_kamar,
+          to_regclass('public.santri') IS NOT NULL AS has_santri,
+          to_regclass('public.perizinan_asrama') IS NOT NULL AS has_izin,
+          to_regclass('public.log_kebersihan_disiplin') IS NOT NULL AS has_logs,
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'kamar_asrama' AND column_name = 'jadwal_piket'
+          ) AS has_piket_col,
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'santri' AND column_name = 'kamar_id'
+          ) AS has_santri_kamar_col,
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'santri' AND column_name = 'status_keberadaan'
+          ) AS has_santri_status_col
       `;
-      await sql`
-        CREATE TABLE IF NOT EXISTS user_sessions (
-          token_hash VARCHAR(64) PRIMARY KEY,
-          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          expires_at TIMESTAMPTZ NOT NULL,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-      `;
-      await sql`
-        CREATE TABLE IF NOT EXISTS kamar_asrama (
-          id SERIAL PRIMARY KEY,
-          nama_gedung VARCHAR(100) NOT NULL,
-          nomor_kamar VARCHAR(32) NOT NULL,
-          kategori VARCHAR(10) NOT NULL CHECK (kategori IN ('putra', 'putri')),
-          kapasitas INTEGER NOT NULL CHECK (kapasitas > 0),
-          musyrif_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-          skor_kebersihan_terakhir INTEGER NOT NULL DEFAULT 80 CHECK (skor_kebersihan_terakhir BETWEEN 0 AND 100),
-          status_kamar VARCHAR(20) NOT NULL DEFAULT 'aktif' CHECK (status_kamar IN ('aktif', 'perbaikan')),
-          jadwal_piket JSONB NOT NULL DEFAULT '[]'::jsonb,
-          UNIQUE (nama_gedung, nomor_kamar)
-        )
-      `;
-      await sql`
-        ALTER TABLE kamar_asrama
-        ADD COLUMN IF NOT EXISTS jadwal_piket JSONB NOT NULL DEFAULT '[]'::jsonb
-      `;
-      await sql`
-        CREATE TABLE IF NOT EXISTS santri (
-          id SERIAL PRIMARY KEY,
-          nis VARCHAR(32) UNIQUE NOT NULL,
-          nama_lengkap VARCHAR(120) NOT NULL,
-          kamar_id INTEGER REFERENCES kamar_asrama(id) ON DELETE SET NULL,
-          nama_wali VARCHAR(120) NOT NULL,
-          no_wa_wali VARCHAR(24) NOT NULL,
-          wali_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-          status_keberadaan VARCHAR(20) NOT NULL DEFAULT 'di_asrama'
-            CHECK (status_keberadaan IN ('di_asrama', 'izin_keluar', 'pulang')),
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-      `;
-      await sql`
-        CREATE TABLE IF NOT EXISTS perizinan_asrama (
-          id SERIAL PRIMARY KEY,
-          santri_id INTEGER NOT NULL REFERENCES santri(id) ON DELETE CASCADE,
-          jenis_izin VARCHAR(24) NOT NULL
-            CHECK (jenis_izin IN ('keluar_sebentar', 'pulang_menginap', 'berobat')),
-          alasan TEXT NOT NULL,
-          tanggal_keluar TIMESTAMP NOT NULL,
-          batas_kembali TIMESTAMP NOT NULL,
-          tanggal_kembali_aktual TIMESTAMP NULL,
-          status_izin VARCHAR(20) NOT NULL DEFAULT 'menunggu'
-            CHECK (status_izin IN ('menunggu', 'disetujui', 'selesai', 'terlambat', 'ditolak')),
-          disetujui_oleh INTEGER REFERENCES users(id) ON DELETE SET NULL,
-          catatan TEXT NULL
-        )
-      `;
-      await sql`
-        CREATE TABLE IF NOT EXISTS log_kebersihan_disiplin (
-          id SERIAL PRIMARY KEY,
-          kamar_id INTEGER NOT NULL REFERENCES kamar_asrama(id) ON DELETE CASCADE,
-          santri_id INTEGER NULL REFERENCES santri(id) ON DELETE SET NULL,
-          jenis VARCHAR(24) NOT NULL
-            CHECK (jenis IN ('kebersihan', 'pelanggaran', 'prestasi_kamar')),
-          deskripsi TEXT NOT NULL,
-          poin INTEGER NOT NULL DEFAULT 0,
-          dicatat_oleh INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
-          tanggal DATE NOT NULL DEFAULT CURRENT_DATE,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-      `;
+
+      const schemaComplete = Boolean(
+        probe?.has_users &&
+          probe?.has_sessions &&
+          probe?.has_kamar &&
+          probe?.has_santri &&
+          probe?.has_izin &&
+          probe?.has_logs &&
+          probe?.has_piket_col &&
+          probe?.has_santri_kamar_col &&
+          probe?.has_santri_status_col
+      );
+
+      if (!schemaComplete) {
+        await sql`
+          CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username VARCHAR(64) UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            nama_lengkap VARCHAR(120) NOT NULL,
+            role VARCHAR(20) NOT NULL CHECK (role IN ('admin', 'musyrif', 'kepsek', 'ortu')),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `;
+        await sql`
+          CREATE TABLE IF NOT EXISTS user_sessions (
+            token_hash VARCHAR(64) PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `;
+        await sql`
+          CREATE TABLE IF NOT EXISTS kamar_asrama (
+            id SERIAL PRIMARY KEY,
+            nama_gedung VARCHAR(100) NOT NULL,
+            nomor_kamar VARCHAR(32) NOT NULL,
+            kategori VARCHAR(10) NOT NULL CHECK (kategori IN ('putra', 'putri')),
+            kapasitas INTEGER NOT NULL CHECK (kapasitas > 0),
+            musyrif_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            skor_kebersihan_terakhir INTEGER NOT NULL DEFAULT 80 CHECK (skor_kebersihan_terakhir BETWEEN 0 AND 100),
+            status_kamar VARCHAR(20) NOT NULL DEFAULT 'aktif' CHECK (status_kamar IN ('aktif', 'perbaikan')),
+            jadwal_piket JSONB NOT NULL DEFAULT '[]'::jsonb,
+            UNIQUE (nama_gedung, nomor_kamar)
+          )
+        `;
+        await sql`
+          ALTER TABLE kamar_asrama
+          ADD COLUMN IF NOT EXISTS jadwal_piket JSONB NOT NULL DEFAULT '[]'::jsonb
+        `;
+        await sql`
+          CREATE TABLE IF NOT EXISTS santri (
+            id SERIAL PRIMARY KEY,
+            nis VARCHAR(32) UNIQUE NOT NULL,
+            nama_lengkap VARCHAR(120) NOT NULL,
+            kamar_id INTEGER REFERENCES kamar_asrama(id) ON DELETE SET NULL,
+            nama_wali VARCHAR(120) NOT NULL,
+            no_wa_wali VARCHAR(24) NOT NULL,
+            wali_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            status_keberadaan VARCHAR(20) NOT NULL DEFAULT 'di_asrama'
+              CHECK (status_keberadaan IN ('di_asrama', 'izin_keluar', 'pulang')),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `;
+        await sql`
+          ALTER TABLE santri
+          ADD COLUMN IF NOT EXISTS kamar_id INTEGER REFERENCES kamar_asrama(id) ON DELETE SET NULL
+        `;
+        await sql`
+          ALTER TABLE santri
+          ADD COLUMN IF NOT EXISTS status_keberadaan VARCHAR(20) NOT NULL DEFAULT 'di_asrama'
+        `;
+        // Ensure CHECK constraint exists safely if column was just added or pre-existing
+        await sql`
+          CREATE INDEX IF NOT EXISTS idx_santri_kamar ON santri(kamar_id)
+        `;
+        await sql`
+          CREATE TABLE IF NOT EXISTS perizinan_asrama (
+            id SERIAL PRIMARY KEY,
+            santri_id INTEGER NOT NULL REFERENCES santri(id) ON DELETE CASCADE,
+            jenis_izin VARCHAR(24) NOT NULL
+              CHECK (jenis_izin IN ('keluar_sebentar', 'pulang_menginap', 'berobat')),
+            alasan TEXT NOT NULL,
+            tanggal_keluar TIMESTAMPTZ NOT NULL,
+            batas_kembali TIMESTAMPTZ NOT NULL,
+            tanggal_kembali_aktual TIMESTAMPTZ NULL,
+            status_izin VARCHAR(20) NOT NULL DEFAULT 'menunggu'
+              CHECK (status_izin IN ('menunggu', 'disetujui', 'selesai', 'terlambat', 'ditolak')),
+            disetujui_oleh INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            catatan TEXT NULL
+          )
+        `;
+        await sql`
+          CREATE TABLE IF NOT EXISTS log_kebersihan_disiplin (
+            id SERIAL PRIMARY KEY,
+            kamar_id INTEGER NOT NULL REFERENCES kamar_asrama(id) ON DELETE CASCADE,
+            santri_id INTEGER NULL REFERENCES santri(id) ON DELETE SET NULL,
+            jenis VARCHAR(24) NOT NULL
+              CHECK (jenis IN ('kebersihan', 'pelanggaran', 'prestasi_kamar')),
+            deskripsi TEXT NOT NULL,
+            poin INTEGER NOT NULL DEFAULT 0,
+            dicatat_oleh INTEGER NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+            tanggal DATE NOT NULL DEFAULT CURRENT_DATE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          )
+        `;
+      }
 
       // Seed initial realistic data ONLY if users table is empty
       const userCountRows = await sql`SELECT COUNT(*)::int AS total FROM users`;
@@ -239,28 +376,37 @@ async function ensureDbReady(sql: SqlClient): Promise<void> {
             ('ortu',    ${unclaimedHash()},  'Bpk. Hendra Gunawan',     'ortu')
           ON CONFLICT (username) DO NOTHING
         `;
+      }
 
+      // Seed rooms if kamar_asrama is empty (works both for fresh DB and migrated DBs)
+      const kamarCountRows = await sql`SELECT COUNT(*)::int AS total FROM kamar_asrama`;
+      const totalKamar = Number(kamarCountRows[0]?.total ?? 0);
+      if (totalKamar === 0) {
         await sql`
           INSERT INTO kamar_asrama (nama_gedung, nomor_kamar, kategori, kapasitas, musyrif_id, skor_kebersihan_terakhir, status_kamar, jadwal_piket)
           VALUES
-            ('Gedung Al-Farabi', 'A-01', 'putra', 4, (SELECT id FROM users WHERE username = 'musyrif'), 94, 'aktif', ${JSON.stringify(defaultPiket(['Zayd Al-Faruq', 'Rafi Pratama Putra', 'Farhan Maulana']))}::jsonb),
-            ('Gedung Al-Farabi', 'A-02', 'putra', 3, (SELECT id FROM users WHERE username = 'musyrif'), 86, 'aktif', ${JSON.stringify(defaultPiket(['Ibrahim Hakim', 'Naufal Azka']))}::jsonb),
-            ('Gedung Khadijah',  'B-01', 'putri', 4, (SELECT id FROM users WHERE username = 'musyrif'), 96, 'aktif', ${JSON.stringify(defaultPiket(['Aisyah Humaira', 'Zahra Kamila']))}::jsonb),
-            ('Gedung Khadijah',  'B-02', 'putri', 2, (SELECT id FROM users WHERE username = 'musyrif'), 78, 'aktif', ${JSON.stringify(defaultPiket(['Hafshah Salma']))}::jsonb)
+            ('Gedung Al-Farabi', 'A-01', 'putra', 4, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 94, 'aktif', ${JSON.stringify(defaultPiket(['Regu Subuh', 'Regu Dzuhur', 'Regu Ashar']))}::jsonb),
+            ('Gedung Al-Farabi', 'A-02', 'putra', 3, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 86, 'aktif', ${JSON.stringify(defaultPiket(['Regu A', 'Regu B']))}::jsonb),
+            ('Gedung Khadijah',  'B-01', 'putri', 4, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 96, 'aktif', ${JSON.stringify(defaultPiket(['Regu 1', 'Regu 2']))}::jsonb),
+            ('Gedung Khadijah',  'B-02', 'putri', 2, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 78, 'aktif', ${JSON.stringify(defaultPiket(['Regu Piket']))}::jsonb)
           ON CONFLICT (nama_gedung, nomor_kamar) DO NOTHING
         `;
+      }
 
+      const santriCountRows = await sql`SELECT COUNT(*)::int AS total FROM santri`;
+      const totalSantri = Number(santriCountRows[0]?.total ?? 0);
+      if (totalSantri === 0) {
         await sql`
           INSERT INTO santri (nis, nama_lengkap, kamar_id, nama_wali, no_wa_wali, wali_user_id, status_keberadaan)
           VALUES
-            ('UA-2026-001', 'Zayd Al-Faruq',      (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), 'Bpk. Hendra Gunawan', '6281234567801', (SELECT id FROM users WHERE username = 'ortu'), 'di_asrama'),
-            ('UA-2026-002', 'Rafi Pratama Putra', (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), 'Bpk. Agus Salim',     '6281234567802', NULL,                                           'izin_keluar'),
-            ('UA-2026-003', 'Farhan Maulana',     (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), 'Ibu Siti Aminah',     '6281234567803', NULL,                                           'di_asrama'),
-            ('UA-2026-004', 'Ibrahim Hakim',      (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-02' LIMIT 1), 'Bpk. Dedi Kurniawan', '6281234567804', NULL,                                           'pulang'),
-            ('UA-2026-005', 'Naufal Azka',        (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-02' LIMIT 1), 'Ibu Rahmawati',       '6281234567805', NULL,                                           'di_asrama'),
-            ('UA-2026-006', 'Aisyah Humaira',     (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-01' LIMIT 1), 'Bpk. Suryadi',        '6281234567806', NULL,                                           'di_asrama'),
-            ('UA-2026-007', 'Zahra Kamila',       (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-01' LIMIT 1), 'Ibu Nurhasanah',      '6281234567807', NULL,                                           'izin_keluar'),
-            ('UA-2026-008', 'Hafshah Salma',      (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-02' LIMIT 1), 'Bpk. Ridwan Hakim',   '6281234567808', NULL,                                           'di_asrama')
+            ('UA-2026-001', 'Zayd Al-Faruq',      (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), 'Bpk. Hendra Gunawan', '6281234567801', (SELECT id FROM users WHERE role = 'ortu' ORDER BY id ASC LIMIT 1), 'di_asrama'),
+            ('UA-2026-002', 'Rafi Pratama Putra', (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), 'Bpk. Agus Salim',     '6281234567802', NULL,                                                   'izin_keluar'),
+            ('UA-2026-003', 'Farhan Maulana',     (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), 'Ibu Siti Aminah',     '6281234567803', NULL,                                                   'di_asrama'),
+            ('UA-2026-004', 'Ibrahim Hakim',      (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-02' LIMIT 1), 'Bpk. Dedi Kurniawan', '6281234567804', NULL,                                                   'pulang'),
+            ('UA-2026-005', 'Naufal Azka',        (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-02' LIMIT 1), 'Ibu Rahmawati',       '6281234567805', NULL,                                                   'di_asrama'),
+            ('UA-2026-006', 'Aisyah Humaira',     (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-01' LIMIT 1), 'Bpk. Suryadi',        '6281234567806', NULL,                                                   'di_asrama'),
+            ('UA-2026-007', 'Zahra Kamila',       (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-01' LIMIT 1), 'Ibu Nurhasanah',      '6281234567807', NULL,                                                   'izin_keluar'),
+            ('UA-2026-008', 'Hafshah Salma',      (SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-02' LIMIT 1), 'Bpk. Ridwan Hakim',   '6281234567808', NULL,                                                   'di_asrama')
           ON CONFLICT (nis) DO NOTHING
         `;
 
@@ -269,29 +415,32 @@ async function ensureDbReady(sql: SqlClient): Promise<void> {
           await sql`
             INSERT INTO perizinan_asrama (santri_id, jenis_izin, alasan, tanggal_keluar, batas_kembali, tanggal_kembali_aktual, status_izin, disetujui_oleh, catatan)
             VALUES
-              ((SELECT id FROM santri WHERE nis = 'UA-2026-001'), 'pulang_menginap', 'Menghadiri acara tasyakuran keluarga di Depok', NOW() + INTERVAL '2 days', NOW() + INTERVAL '4 days', NULL, 'menunggu', NULL, 'Diajukan secara online oleh wali santri'),
-              ((SELECT id FROM santri WHERE nis = 'UA-2026-002'), 'keluar_sebentar', 'Membeli perlengkapan kitab & alat tulis di Cileungsi', NOW() - INTERVAL '2 hours', NOW() + INTERVAL '2 hours', NULL, 'disetujui', (SELECT id FROM users WHERE username = 'musyrif'), 'Wajib kembali sebelum Maghrib'),
-              ((SELECT id FROM santri WHERE nis = 'UA-2026-004'), 'pulang_menginap', 'Menjenguk nenek yang sedang dirawat', NOW() - INTERVAL '2 days', NOW() - INTERVAL '4 hours', NULL, 'terlambat', (SELECT id FROM users WHERE username = 'musyrif'), 'Belum lapor gerbang, wali sudah dihubungi'),
-              ((SELECT id FROM santri WHERE nis = 'UA-2026-006'), 'berobat', 'Kontrol gigi rutin di Klinik Adrikma', NOW() - INTERVAL '3 days', NOW() - INTERVAL '3 days' + INTERVAL '3 hours', NOW() - INTERVAL '3 days' + INTERVAL '2 hours', 'selesai', (SELECT id FROM users WHERE username = 'musyrif'), 'Sudah kembali tepat waktu'),
-              ((SELECT id FROM santri WHERE nis = 'UA-2026-007'), 'berobat', 'Pemeriksaan demam ringan di puskesmas terdekat', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '3 hours', NULL, 'disetujui', (SELECT id FROM users WHERE username = 'musyrif'), 'Didampingi ustadzah pembina')
-          `;
-        }
-
-        const logCountRows = await sql`SELECT COUNT(*)::int AS total FROM log_kebersihan_disiplin`;
-        if (Number(logCountRows[0]?.total ?? 0) === 0) {
-          await sql`
-            INSERT INTO log_kebersihan_disiplin (kamar_id, santri_id, jenis, deskripsi, poin, dicatat_oleh, tanggal)
-            VALUES
-              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-01' LIMIT 1), NULL, 'prestasi_kamar', 'Kamar terbersih dan paling rapi pekan ini, lemari dan rak mushaf tertata sempurna', 20, (SELECT id FROM users WHERE username = 'musyrif'), CURRENT_DATE),
-              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), NULL, 'kebersihan', 'Sidak pagi: lantai bersih, kasur rapi, sandal tersusun di rak depan', 15, (SELECT id FROM users WHERE username = 'musyrif'), CURRENT_DATE),
-              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-02' LIMIT 1), (SELECT id FROM santri WHERE nis = 'UA-2026-005'), 'pelanggaran', 'Terlambat mengikuti piket sapu teras ba''da Subuh', -5, (SELECT id FROM users WHERE username = 'musyrif'), CURRENT_DATE - 1),
-              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), (SELECT id FROM santri WHERE nis = 'UA-2026-001'), 'kebersihan', 'Inisiatif membersihkan tempat wudhu dan merapikan mushola asrama', 10, (SELECT id FROM users WHERE username = 'musyrif'), CURRENT_DATE - 1),
-              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-02' LIMIT 1), NULL, 'kebersihan', 'Perlu perapian tambahan pada area jemuran dan rak sepatu bawah', 5, (SELECT id FROM users WHERE username = 'musyrif'), CURRENT_DATE - 2)
+              ((SELECT id FROM santri WHERE nis = 'UA-2026-001' LIMIT 1), 'pulang_menginap', 'Menghadiri acara tasyakuran keluarga di Depok', NOW() + INTERVAL '2 days', NOW() + INTERVAL '4 days', NULL, 'menunggu', NULL, 'Diajukan secara online oleh wali santri'),
+              ((SELECT id FROM santri WHERE nis = 'UA-2026-002' LIMIT 1), 'keluar_sebentar', 'Membeli perlengkapan kitab & alat tulis di Cileungsi', NOW() - INTERVAL '2 hours', NOW() + INTERVAL '2 hours', NULL, 'disetujui', COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 'Wajib kembali sebelum Maghrib'),
+              ((SELECT id FROM santri WHERE nis = 'UA-2026-004' LIMIT 1), 'pulang_menginap', 'Menjenguk nenek yang sedang dirawat', NOW() - INTERVAL '2 days', NOW() - INTERVAL '4 hours', NULL, 'terlambat', COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 'Belum lapor gerbang, wali sudah dihubungi'),
+              ((SELECT id FROM santri WHERE nis = 'UA-2026-006' LIMIT 1), 'berobat', 'Kontrol gigi rutin di Klinik Adrikma', NOW() - INTERVAL '3 days', NOW() - INTERVAL '3 days' + INTERVAL '3 hours', NOW() - INTERVAL '3 days' + INTERVAL '2 hours', 'selesai', COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 'Sudah kembali tepat waktu'),
+              ((SELECT id FROM santri WHERE nis = 'UA-2026-007' LIMIT 1), 'berobat', 'Pemeriksaan demam ringan di puskesmas terdekat', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '3 hours', NULL, 'disetujui', COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), 'Didampingi ustadzah pembina')
           `;
         }
       }
+
+      const logCountRows = await sql`SELECT COUNT(*)::int AS total FROM log_kebersihan_disiplin`;
+      if (Number(logCountRows[0]?.total ?? 0) === 0) {
+        await sql`
+          INSERT INTO log_kebersihan_disiplin (kamar_id, santri_id, jenis, deskripsi, poin, dicatat_oleh, tanggal)
+          SELECT v.kamar_id, v.santri_id, v.jenis, v.deskripsi, v.poin, v.dicatat_oleh, v.tanggal
+          FROM (
+            VALUES
+              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-01' LIMIT 1), NULL::integer, 'prestasi_kamar', 'Kamar terbersih dan paling rapi pekan ini, lemari dan rak mushaf tertata sempurna', 20, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), CURRENT_DATE),
+              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'A-01' LIMIT 1), NULL::integer, 'kebersihan', 'Sidak pagi: lantai bersih, kasur rapi, sandal tersusun di rak depan', 15, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), CURRENT_DATE),
+              ((SELECT id FROM kamar_asrama WHERE nomor_kamar = 'B-02' LIMIT 1), NULL::integer, 'kebersihan', 'Perlu perapian tambahan pada area jemuran dan rak sepatu bawah', 5, COALESCE((SELECT id FROM users WHERE role = 'musyrif' ORDER BY id ASC LIMIT 1), (SELECT id FROM users ORDER BY id ASC LIMIT 1)), CURRENT_DATE - 1)
+          ) AS v(kamar_id, santri_id, jenis, deskripsi, poin, dicatat_oleh, tanggal)
+          WHERE v.kamar_id IS NOT NULL AND v.dicatat_oleh IS NOT NULL
+        `;
+      }
     })().catch((err) => {
       dbReadyPromise = null;
+      dbReadyUrl = null;
       throw err;
     });
   }
@@ -311,6 +460,46 @@ async function createDbSession(sql: SqlClient, userId: number): Promise<string> 
 
 const app = express();
 app.disable('x-powered-by');
+
+// 1. Normalize Vercel rewrite URL (/api/index?__route=auth/status -> /api/auth/status)
+app.use((req, _res, next) => {
+  try {
+    const parsed = new URL(req.url || '/', 'http://localhost');
+    const routeParam = parsed.searchParams.get('__route');
+    if (routeParam !== null) {
+      parsed.searchParams.delete('__route');
+      const cleanedSubpath = routeParam.replace(/^\/+/, '');
+      const qs = parsed.searchParams.toString();
+      req.url = `/api${cleanedSubpath ? `/${cleanedSubpath}` : ''}${qs ? `?${qs}` : ''}`;
+    } else if (parsed.pathname === '/index' || parsed.pathname === '/') {
+      const qs = parsed.searchParams.toString();
+      req.url = `/api${qs ? `?${qs}` : ''}`;
+    } else if (!parsed.pathname.startsWith('/api')) {
+      const qs = parsed.searchParams.toString();
+      req.url = `/api${parsed.pathname.startsWith('/') ? parsed.pathname : `/${parsed.pathname}`}${qs ? `?${qs}` : ''}`;
+    }
+  } catch {
+    // Keep original req.url if parsing fails
+  }
+  next();
+});
+
+// 2. Guard against Vercel @vercel/node pre-parsed body so express.json() doesn't hang or double-read
+app.use((req, _res, next) => {
+  const r = req as Request & { _body?: boolean };
+  if (r.body !== undefined) {
+    if (typeof r.body === 'string') {
+      try {
+        r.body = r.body ? JSON.parse(r.body) : {};
+      } catch {
+        // Leave string body intact if not JSON
+      }
+    }
+    r._body = true;
+  }
+  next();
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 app.use((_req, res, next) => {
@@ -319,13 +508,84 @@ app.use((_req, res, next) => {
   next();
 });
 
-// Ensure database connection & schema exist on every API request
-app.use(async (_req, res, next) => {
+// Diagnostic health check (does NOT leak secrets; reports Neon & schema status accurately)
+app.get('/api/health', async (_req, res) => {
+  const envInfo = detectDatabaseEnv();
+  if (!envInfo.url) {
+    res.status(503).json({
+      ok: false,
+      runtime: 'vercel-neon',
+      envConfigured: false,
+      envSource: envInfo.source,
+      dbConnected: false,
+      tablesReady: false,
+      error:
+        envInfo.invalidFormat ??
+        'DATABASE_URL belum diatur pada Environment Variables Vercel. Tambahkan Connection String Neon lalu Redeploy.',
+    });
+    return;
+  }
+
   const sql = getSql();
   if (!sql) {
     res.status(503).json({
-      error: 'DATABASE_URL belum diatur pada Environment Variables Vercel. Silakan tambahkan DATABASE_URL Neon lalu Redeploy.',
+      ok: false,
+      runtime: 'vercel-neon',
+      envConfigured: false,
+      envSource: envInfo.source,
+      dbConnected: false,
+      tablesReady: false,
+      error: 'Koneksi Neon belum siap.',
     });
+    return;
+  }
+
+  try {
+    await sql`SELECT 1`;
+    await ensureDbReady(sql);
+    const [counts] = await sql`
+      SELECT
+        (SELECT COUNT(*)::int FROM users) AS total_users,
+        (SELECT COUNT(*)::int FROM kamar_asrama) AS total_kamar,
+        (SELECT COUNT(*)::int FROM santri) AS total_santri
+    `;
+    res.json({
+      ok: true,
+      runtime: 'vercel-neon',
+      envConfigured: true,
+      envSource: envInfo.source,
+      dbConnected: true,
+      tablesReady: true,
+      counts,
+    });
+  } catch (err) {
+    console.error('GET /api/health error:', err);
+    res.status(500).json({
+      ok: false,
+      runtime: 'vercel-neon',
+      envConfigured: true,
+      envSource: envInfo.source,
+      dbConnected: false,
+      tablesReady: false,
+      error: classifyDbError(err),
+    });
+  }
+});
+
+// Ensure database connection & schema exist on all API routes
+app.use('/api', async (_req, res, next) => {
+  const envInfo = detectDatabaseEnv();
+  if (!envInfo.url) {
+    res.status(503).json({
+      error:
+        envInfo.invalidFormat ??
+        'DATABASE_URL belum diatur pada Environment Variables Vercel. Tambahkan DATABASE_URL Neon lalu Redeploy.',
+    });
+    return;
+  }
+  const sql = getSql();
+  if (!sql) {
+    res.status(503).json({ error: 'DATABASE_URL Neon tidak valid.' });
     return;
   }
   try {
@@ -334,7 +594,7 @@ app.use(async (_req, res, next) => {
   } catch (err) {
     console.error('Database init error:', err);
     res.status(500).json({
-      error: 'Gagal terhubung ke database Neon. Periksa nilai DATABASE_URL (pastikan menggunakan ?sslmode=require) lalu Redeploy.',
+      error: classifyDbError(err),
     });
   }
 });
@@ -388,13 +648,7 @@ function requireRoles(...roles: UserRole[]) {
   };
 }
 
-// ==================== HEALTH & AUTH ====================
-app.get('/api/health', async (_req, res) => {
-  const sql = getSql()!;
-  await sql`SELECT 1`;
-  res.json({ ok: true });
-});
-
+// ==================== AUTH ====================
 app.get('/api/auth/status', async (_req, res) => {
   try {
     const sql = getSql()!;
@@ -412,7 +666,7 @@ app.get('/api/auth/status', async (_req, res) => {
     });
   } catch (err) {
     console.error('GET /api/auth/status error:', err);
-    res.status(500).json({ error: 'Gagal memuat status akun.' });
+    res.status(500).json({ error: classifyDbError(err) });
   }
 });
 
@@ -628,6 +882,10 @@ app.post('/api/kamar', requireAuth, requireRoles('admin'), async (req, res) => {
     `;
     res.status(201).json({
       ...created,
+      id: Number(created.id),
+      kapasitas: Number(created.kapasitas),
+      musyrif_id: created.musyrif_id ? Number(created.musyrif_id) : null,
+      skor_kebersihan_terakhir: Number(created.skor_kebersihan_terakhir),
       jumlah_penghuni: 0,
       sisa_kapasitas: kapasitas,
       persen_hunian: 0,
@@ -664,6 +922,10 @@ app.patch('/api/kamar/:id', requireAuth, requireRoles('admin'), async (req, res)
       res.status(400).json({ error: `Kapasitas tidak boleh kurang dari penghuni aktif (${terisi} santri).` });
       return;
     }
+    if (kapasitas > 50) {
+      res.status(400).json({ error: 'Kapasitas kamar maksimal 50 santri.' });
+      return;
+    }
 
     const nama_gedung = req.body?.nama_gedung ? cleanText(req.body.nama_gedung, 100) : String(current.nama_gedung);
     const nomor_kamar = req.body?.nomor_kamar ? cleanText(req.body.nomor_kamar, 32).toUpperCase() : String(current.nomor_kamar);
@@ -672,6 +934,18 @@ app.patch('/api/kamar/:id', requireAuth, requireRoles('admin'), async (req, res)
     const musyrif_id = req.body?.musyrif_id !== undefined
       ? (req.body.musyrif_id ? parsePositiveInt(req.body.musyrif_id) : null)
       : (current.musyrif_id ? Number(current.musyrif_id) : null);
+
+    const dup = await sql`
+      SELECT id FROM kamar_asrama
+      WHERE id <> ${id}
+        AND LOWER(nama_gedung) = ${nama_gedung.toLowerCase()}
+        AND LOWER(nomor_kamar) = ${nomor_kamar.toLowerCase()}
+      LIMIT 1
+    `;
+    if (dup.length > 0) {
+      res.status(409).json({ error: 'Nomor kamar tersebut sudah terdaftar di gedung yang sama.' });
+      return;
+    }
 
     const [updated] = await sql`
       UPDATE kamar_asrama
@@ -682,6 +956,10 @@ app.patch('/api/kamar/:id', requireAuth, requireRoles('admin'), async (req, res)
     `;
     res.json({
       ...updated,
+      id: Number(updated.id),
+      kapasitas: Number(updated.kapasitas),
+      musyrif_id: updated.musyrif_id ? Number(updated.musyrif_id) : null,
+      skor_kebersihan_terakhir: Number(updated.skor_kebersihan_terakhir),
       jumlah_penghuni: terisi,
       sisa_kapasitas: Math.max(0, kapasitas - terisi),
       persen_hunian: Math.min(100, Math.round((terisi / kapasitas) * 100)),
@@ -715,7 +993,7 @@ app.patch('/api/kamar/:id/piket', requireAuth, requireRoles('admin', 'musyrif'),
       res.status(404).json({ error: 'Kamar tidak ditemukan.' });
       return;
     }
-    res.json(updated);
+    res.json({ ...updated, id: Number(updated.id) });
   } catch (err) {
     console.error('PATCH /api/kamar/:id/piket error:', err);
     res.status(500).json({ error: 'Gagal menyimpan jadwal piket.' });
@@ -792,7 +1070,15 @@ app.get('/api/santri', requireAuth, async (req: AuthedRequest, res) => {
         );
       }
     }
-    res.json(result.map((s) => ({ ...s, id: Number(s.id), kamar_id: s.kamar_id ? Number(s.kamar_id) : null })));
+    res.json(
+      result.map((s) => ({
+        ...s,
+        id: Number(s.id),
+        kamar_id: s.kamar_id ? Number(s.kamar_id) : null,
+        wali_user_id: s.wali_user_id ? Number(s.wali_user_id) : null,
+        created_at: toIsoSafe(s.created_at) ?? new Date().toISOString(),
+      }))
+    );
   } catch (err) {
     console.error('GET /api/santri error:', err);
     res.status(500).json({ error: 'Gagal memuat data santri.' });
@@ -846,7 +1132,12 @@ app.post('/api/santri', requireAuth, requireRoles('admin'), async (req, res) => 
       VALUES (${nis}, ${nama_lengkap}, ${kamar_id}, ${nama_wali}, ${no_wa_wali}, NULL, 'di_asrama')
       RETURNING *
     `;
-    res.status(201).json(created);
+    res.status(201).json({
+      ...created,
+      id: Number(created.id),
+      kamar_id: created.kamar_id ? Number(created.kamar_id) : null,
+      created_at: toIsoSafe(created.created_at) ?? new Date().toISOString(),
+    });
   } catch (err) {
     console.error('POST /api/santri error:', err);
     res.status(500).json({ error: 'Gagal menambahkan santri.' });
@@ -897,7 +1188,12 @@ app.patch('/api/santri/:id/pindah-kamar', requireAuth, requireRoles('admin'), as
       res.status(404).json({ error: 'Santri tidak ditemukan.' });
       return;
     }
-    res.json(updated);
+    res.json({
+      ...updated,
+      id: Number(updated.id),
+      kamar_id: updated.kamar_id ? Number(updated.kamar_id) : null,
+      created_at: toIsoSafe(updated.created_at) ?? new Date().toISOString(),
+    });
   } catch (err) {
     console.error('PATCH /api/santri/:id/pindah-kamar error:', err);
     res.status(500).json({ error: 'Gagal memindahkan kamar santri.' });
@@ -959,16 +1255,21 @@ app.get('/api/izin', requireAuth, async (req: AuthedRequest, res) => {
             ORDER BY p.tanggal_keluar DESC
           `;
 
-    let result = rows.map((row) => ({
-      ...row,
-      id: Number(row.id),
-      santri_id: Number(row.santri_id),
-      status_izin: computeEffectiveStatusIzin(
-        String(row.status_izin),
-        String(row.batas_kembali),
-        row.tanggal_kembali_aktual ? String(row.tanggal_kembali_aktual) : null
-      ),
-    }));
+    let result = rows.map((row) => {
+      const tanggalKeluar = toIsoSafe(row.tanggal_keluar) ?? new Date().toISOString();
+      const batasKembali = toIsoSafe(row.batas_kembali) ?? new Date().toISOString();
+      const kembaliAktual = toIsoSafe(row.tanggal_kembali_aktual);
+      return {
+        ...row,
+        id: Number(row.id),
+        santri_id: Number(row.santri_id),
+        disetujui_oleh: row.disetujui_oleh ? Number(row.disetujui_oleh) : null,
+        tanggal_keluar: tanggalKeluar,
+        batas_kembali: batasKembali,
+        tanggal_kembali_aktual: kembaliAktual,
+        status_izin: computeEffectiveStatusIzin(String(row.status_izin), batasKembali, kembaliAktual),
+      };
+    });
 
     const santriIdParam = user.role !== 'ortu' && req.query.santri_id ? parsePositiveInt(req.query.santri_id) : null;
     const statusParam = cleanText(req.query.status, 24);
@@ -1019,7 +1320,14 @@ app.post('/api/izin', requireAuth, requireRoles('admin', 'musyrif', 'ortu'), asy
       VALUES (${santriId}, ${jenis_izin}, ${alasan}, ${tKeluar.toISOString()}, ${tKembali.toISOString()}, 'menunggu', ${catatan ?? (user.role === 'ortu' ? 'Diajukan secara online oleh Orang Tua / Wali' : null)})
       RETURNING *
     `;
-    res.status(201).json(created);
+    res.status(201).json({
+      ...created,
+      id: Number(created.id),
+      santri_id: Number(created.santri_id),
+      tanggal_keluar: toIsoSafe(created.tanggal_keluar) ?? tKeluar.toISOString(),
+      batas_kembali: toIsoSafe(created.batas_kembali) ?? tKembali.toISOString(),
+      tanggal_kembali_aktual: toIsoSafe(created.tanggal_kembali_aktual),
+    });
   } catch (err) {
     console.error('POST /api/izin error:', err);
     res.status(500).json({ error: 'Gagal mengajukan perizinan.' });
@@ -1068,7 +1376,14 @@ app.patch('/api/izin/:id/status', requireAuth, requireRoles('admin', 'musyrif'),
       }
     }
 
-    res.json(izin);
+    res.json({
+      ...izin,
+      id: Number(izin.id),
+      santri_id: Number(izin.santri_id),
+      tanggal_keluar: toIsoSafe(izin.tanggal_keluar),
+      batas_kembali: toIsoSafe(izin.batas_kembali),
+      tanggal_kembali_aktual: toIsoSafe(izin.tanggal_kembali_aktual),
+    });
   } catch (err) {
     console.error('PATCH /api/izin/:id/status error:', err);
     res.status(500).json({ error: 'Gagal memperbarui status izin.' });
@@ -1130,8 +1445,12 @@ app.get('/api/kebersihan', requireAuth, async (req: AuthedRequest, res) => {
       rows.map((l) => ({
         ...l,
         id: Number(l.id),
+        kamar_id: Number(l.kamar_id),
+        santri_id: l.santri_id ? Number(l.santri_id) : null,
         poin: Number(l.poin),
-        tanggal: String(l.tanggal).slice(0, 10),
+        dicatat_oleh: Number(l.dicatat_oleh),
+        tanggal: toDateOnlySafe(l.tanggal),
+        created_at: toIsoSafe(l.created_at) ?? new Date().toISOString(),
       }))
     );
   } catch (err) {
@@ -1158,6 +1477,20 @@ app.post('/api/kebersihan', requireAuth, requireRoles('admin', 'musyrif'), async
       res.status(400).json({ error: 'Lengkapi data penilaian kebersihan/kedisiplinan dengan benar.' });
       return;
     }
+
+    const [kamarRow] = await sql`SELECT id FROM kamar_asrama WHERE id = ${kamar_id} LIMIT 1`;
+    if (!kamarRow) {
+      res.status(404).json({ error: 'Kamar tidak ditemukan.' });
+      return;
+    }
+    if (santri_id) {
+      const [santriRow] = await sql`SELECT id FROM santri WHERE id = ${santri_id} LIMIT 1`;
+      if (!santriRow) {
+        res.status(404).json({ error: 'Data santri tidak ditemukan.' });
+        return;
+      }
+    }
+
     const poin = jenis === 'pelanggaran' ? -Math.abs(Math.round(rawPoin)) : Math.abs(Math.round(rawPoin));
     const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(tanggal) ? tanggal : new Date().toISOString().slice(0, 10);
 
@@ -1173,7 +1506,17 @@ app.post('/api/kebersihan', requireAuth, requireRoles('admin', 'musyrif'), async
       `;
     }
 
-    res.status(201).json({ log });
+    res.status(201).json({
+      log: {
+        ...log,
+        id: Number(log.id),
+        kamar_id: Number(log.kamar_id),
+        santri_id: log.santri_id ? Number(log.santri_id) : null,
+        poin: Number(log.poin),
+        tanggal: toDateOnlySafe(log.tanggal),
+        created_at: toIsoSafe(log.created_at) ?? new Date().toISOString(),
+      },
+    });
   } catch (err) {
     console.error('POST /api/kebersihan error:', err);
     res.status(500).json({ error: 'Gagal menyimpan catatan kebersihan.' });
@@ -1205,7 +1548,13 @@ app.get('/api/users', requireAuth, requireRoles('admin'), async (_req, res) => {
   try {
     const sql = getSql()!;
     const rows = await sql`SELECT id, username, nama_lengkap, role, created_at FROM users ORDER BY id ASC`;
-    res.json(rows.map((u) => ({ ...u, id: Number(u.id) })));
+    res.json(
+      rows.map((u) => ({
+        ...u,
+        id: Number(u.id),
+        created_at: toIsoSafe(u.created_at) ?? new Date().toISOString(),
+      }))
+    );
   } catch (err) {
     console.error('GET /api/users error:', err);
     res.status(500).json({ error: 'Gagal memuat daftar akun.' });
@@ -1234,7 +1583,11 @@ app.post('/api/users', requireAuth, requireRoles('admin'), async (req, res) => {
       VALUES (${username}, ${hashPassword(password)}, ${nama_lengkap}, ${role})
       RETURNING id, username, nama_lengkap, role, created_at
     `;
-    res.status(201).json(created);
+    res.status(201).json({
+      ...created,
+      id: Number(created.id),
+      created_at: toIsoSafe(created.created_at) ?? new Date().toISOString(),
+    });
   } catch (err) {
     console.error('POST /api/users error:', err);
     res.status(500).json({ error: 'Gagal menambahkan akun.' });
@@ -1280,8 +1633,8 @@ app.get('/api/stats', requireAuth, async (req: AuthedRequest, res) => {
       const eff = izinRows.map((i) =>
         computeEffectiveStatusIzin(
           String(i.status_izin),
-          String(i.batas_kembali),
-          i.tanggal_kembali_aktual ? String(i.tanggal_kembali_aktual) : null
+          i.batas_kembali,
+          i.tanggal_kembali_aktual
         )
       );
       const roomSet = new Set(children.map((c) => c.kamar_id).filter(Boolean));
@@ -1360,8 +1713,8 @@ app.get('/api/stats', requireAuth, async (req: AuthedRequest, res) => {
     const effStatuses = izinRows.map((i) =>
       computeEffectiveStatusIzin(
         String(i.status_izin),
-        String(i.batas_kembali),
-        i.tanggal_kembali_aktual ? String(i.tanggal_kembali_aktual) : null
+        i.batas_kembali,
+        i.tanggal_kembali_aktual
       )
     );
 
@@ -1412,7 +1765,17 @@ app.get('/api/export/csv', requireAuth, requireRoles('admin'), async (req, res) 
         ORDER BY p.tanggal_keluar DESC
       `;
       for (const r of rows) {
-        lines.push([r.nis, r.nama_lengkap, r.nomor_kamar ?? '-', r.jenis_izin, r.alasan, r.tanggal_keluar, r.batas_kembali, r.status_izin, r.catatan ?? ''].map(csvSafeCell).join(','));
+        lines.push([
+          r.nis,
+          r.nama_lengkap,
+          r.nomor_kamar ?? '-',
+          r.jenis_izin,
+          r.alasan,
+          toIsoSafe(r.tanggal_keluar) ?? '',
+          toIsoSafe(r.batas_kembali) ?? '',
+          computeEffectiveStatusIzin(String(r.status_izin), r.batas_kembali, r.tanggal_kembali_aktual),
+          r.catatan ?? '',
+        ].map(csvSafeCell).join(','));
       }
     } else if (type === 'kebersihan') {
       lines.push(['Tanggal', 'Gedung', 'Kamar', 'Santri', 'Jenis', 'Deskripsi', 'Poin', 'Dicatat Oleh'].map(csvSafeCell).join(','));
@@ -1425,7 +1788,16 @@ app.get('/api/export/csv', requireAuth, requireRoles('admin'), async (req, res) 
         ORDER BY l.created_at DESC
       `;
       for (const r of rows) {
-        lines.push([String(r.tanggal).slice(0, 10), r.nama_gedung, r.nomor_kamar, r.nama_santri ?? 'Penilaian Kamar', r.jenis, r.deskripsi, r.poin, r.nama_pencatat ?? '-'].map(csvSafeCell).join(','));
+        lines.push([
+          toDateOnlySafe(r.tanggal),
+          r.nama_gedung,
+          r.nomor_kamar,
+          r.nama_santri ?? 'Penilaian Kamar',
+          r.jenis,
+          r.deskripsi,
+          r.poin,
+          r.nama_pencatat ?? '-',
+        ].map(csvSafeCell).join(','));
       }
     } else {
       lines.push(['NIS', 'Nama Santri', 'Gedung', 'Kamar', 'Nama Wali', 'No WA Wali', 'Status Keberadaan'].map(csvSafeCell).join(','));
@@ -1453,4 +1825,5 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
 });
 
+export { detectDatabaseEnv };
 export default app;

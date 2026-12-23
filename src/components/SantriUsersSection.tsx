@@ -16,6 +16,7 @@ import type {
   StatusKeberadaan,
   UserRole,
 } from '../types';
+import { readApiJson } from '../utils/api';
 import { buildWaUrl, labelKeberadaan, labelRole } from '../utils/format';
 
 interface SantriUsersSectionProps {
@@ -75,21 +76,26 @@ export function SantriUsersSection({
   });
 
   async function handleExportCsv(type: 'santri' | 'izin' | 'kebersihan') {
-    const res = await apiFetch(`/api/export/csv?type=${type}`);
-    if (!res.ok) {
-      onToast('Gagal mengekspor data CSV.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/export/csv?type=${type}`);
+      if (!res.ok) {
+        const { data } = await readApiJson(res);
+        onToast(data.error || 'Gagal mengekspor data CSV.', 'error');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `asrama-ulul-albab-${type}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onToast(`Berkas CSV (${type}) berhasil diunduh.`);
+    } catch {
+      onToast('Gagal terhubung ke server saat mengekspor CSV.', 'error');
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `asrama-ulul-albab-${type}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    onToast(`Berkas CSV (${type}) berhasil diunduh.`);
   }
 
   async function handleCreateSantri(e: React.FormEvent) {
@@ -103,8 +109,8 @@ export function SantriUsersSection({
           kamar_id: santriForm.kamar_id ? Number(santriForm.kamar_id) : null,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal menambah santri.', 'error');
         return;
       }
@@ -112,6 +118,8 @@ export function SantriUsersSection({
       setShowAddSantri(false);
       setSantriForm({ nis: '', nama_lengkap: '', kamar_id: '', nama_wali: '', no_wa_wali: '628' });
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menambah santri.', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -128,28 +136,34 @@ export function SantriUsersSection({
           kamar_id: mutasiKamarId === '' ? null : Number(mutasiKamarId),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal memindahkan kamar.', 'error');
         return;
       }
       onToast(`Kamar ${mutasiTarget.nama_lengkap} diperbarui.`);
       setMutasiTarget(null);
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat memindahkan kamar.', 'error');
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleDeleteSantri(s: Santri) {
-    const res = await apiFetch(`/api/santri/${s.id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok) {
-      onToast(data.error || 'Gagal menghapus data santri.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/santri/${s.id}`, { method: 'DELETE' });
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
+        onToast(data.error || 'Gagal menghapus data santri.', 'error');
+        return;
+      }
+      onToast(`Data ${s.nama_lengkap} dihapus.`);
+      await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menghapus santri.', 'error');
     }
-    onToast(`Data ${s.nama_lengkap} dihapus.`);
-    await onRefresh();
   }
 
   async function handleCreateUser(e: React.FormEvent) {
@@ -160,8 +174,8 @@ export function SantriUsersSection({
         method: 'POST',
         body: JSON.stringify(userForm),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal menambahkan akun.', 'error');
         return;
       }
@@ -169,20 +183,26 @@ export function SantriUsersSection({
       setShowAddUser(false);
       setUserForm({ username: '', nama_lengkap: '', role: 'musyrif', password: '' });
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menambah akun.', 'error');
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleDeleteUser(u: AuthUser) {
-    const res = await apiFetch(`/api/users/${u.id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok) {
-      onToast(data.error || 'Gagal menghapus akun.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/users/${u.id}`, { method: 'DELETE' });
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
+        onToast(data.error || 'Gagal menghapus akun.', 'error');
+        return;
+      }
+      onToast(`Akun ${u.username} dihapus.`);
+      await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menghapus akun.', 'error');
     }
-    onToast(`Akun ${u.username} dihapus.`);
-    await onRefresh();
   }
 
   return (

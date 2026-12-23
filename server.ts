@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
+import neonApiApp, { detectDatabaseEnv } from './api/index.ts';
 
 type UserRole = 'admin' | 'musyrif' | 'kepsek' | 'ortu';
 type KategoriKamar = 'putra' | 'putri';
@@ -626,7 +627,6 @@ function enrichLog(log: StoredLog) {
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
 
   // Basic security headers (no X-Frame-Options so AI Studio iframe works cleanly)
   app.use((_req, res, next) => {
@@ -634,6 +634,22 @@ async function startServer() {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
+
+  // If Neon DATABASE_URL is configured locally, route /api/* through the exact Neon serverless handler
+  const neonEnv = detectDatabaseEnv();
+  if (neonEnv.url) {
+    console.log(`[Asrama Ulul Albab] Menggunakan Neon PostgreSQL via ${neonEnv.source}.`);
+    app.use((req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        return neonApiApp(req, res, next);
+      }
+      next();
+    });
+  } else {
+    console.log('[Asrama Ulul Albab] DATABASE_URL tidak ditemukan — menggunakan penyimpanan lokal (data/asrama-store.json).');
+  }
+
+  app.use(express.json({ limit: '1mb' }));
 
   // Auth middleware
   function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -773,7 +789,13 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      runtime: 'local-store',
+      envConfigured: false,
+      dbConnected: true,
+      tablesReady: true,
+    });
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {

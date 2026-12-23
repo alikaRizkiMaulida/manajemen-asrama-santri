@@ -15,6 +15,7 @@ import type {
   Santri,
   StatusKamar,
 } from '../types';
+import { readApiJson } from '../utils/api';
 import { getKapasitasStatus, getSkorColor, labelKeberadaan } from '../utils/format';
 
 interface KamarSectionProps {
@@ -100,28 +101,34 @@ export function KamarSection({
         method: editingKamar ? 'PATCH' : 'POST',
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal menyimpan kamar.', 'error');
         return;
       }
       onToast(editingKamar ? 'Data kamar diperbarui.' : 'Kamar baru berhasil ditambahkan.');
       setShowForm(false);
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menyimpan kamar.', 'error');
     } finally {
       setSubmitting(false);
     }
   }
 
   async function handleDeleteKamar(k: KamarAsrama) {
-    const res = await apiFetch(`/api/kamar/${k.id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (!res.ok) {
-      onToast(data.error || 'Gagal menghapus kamar.', 'error');
-      return;
+    try {
+      const res = await apiFetch(`/api/kamar/${k.id}`, { method: 'DELETE' });
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
+        onToast(data.error || 'Gagal menghapus kamar.', 'error');
+        return;
+      }
+      onToast(`Kamar ${k.nomor_kamar} dihapus.`);
+      await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menghapus kamar.', 'error');
     }
-    onToast(`Kamar ${k.nomor_kamar} dihapus.`);
-    await onRefresh();
   }
 
   function openPiket(k: KamarAsrama) {
@@ -151,14 +158,16 @@ export function KamarSection({
         method: 'PATCH',
         body: JSON.stringify({ jadwal_piket: piketDraft }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Gagal menyimpan jadwal piket.', 'error');
         return;
       }
       onToast(`Jadwal piket Kamar ${piketModalKamar.nomor_kamar} tersimpan.`);
       setPiketModalKamar(null);
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat menyimpan piket.', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -175,14 +184,16 @@ export function KamarSection({
           kamar_id: mutasiKamarId === '' ? null : Number(mutasiKamarId),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson(res);
+      if (!ok) {
         onToast(data.error || 'Mutasi kamar gagal.', 'error');
         return;
       }
       onToast(`Penempatan kamar ${mutasiSantri.nama_lengkap} berhasil diperbarui.`);
       setMutasiSantri(null);
       await onRefresh();
+    } catch {
+      onToast('Gagal terhubung ke server saat memindahkan kamar.', 'error');
     } finally {
       setSubmitting(false);
     }

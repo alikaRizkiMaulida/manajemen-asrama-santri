@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, KeyRound, Lock, Moon, ShieldCheck, Sun, UserCheck } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Lock, Moon, RefreshCw, ShieldCheck, Sun, UserCheck } from 'lucide-react';
 import type { AuthUser, UserRole } from '../types';
+import { readApiJson } from '../utils/api';
 import { HERO_BANNER_PATH, labelRole } from '../utils/format';
 
 interface LoginViewProps {
@@ -8,6 +9,9 @@ interface LoginViewProps {
   onToggleDark: () => void;
   adminPasswordClaimed: boolean;
   demoSwitchEnabled: boolean;
+  serverError: string;
+  checkingServer: boolean;
+  onRetryConnection: () => void;
   onAuthSuccess: (token: string, user: AuthUser) => void;
 }
 
@@ -23,6 +27,9 @@ export function LoginView({
   onToggleDark,
   adminPasswordClaimed,
   demoSwitchEnabled,
+  serverError,
+  checkingServer,
+  onRetryConnection,
   onAuthSuccess,
 }: LoginViewProps) {
   const [username, setUsername] = useState('');
@@ -32,20 +39,6 @@ export function LoginView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
-
-  async function readApiResponse(res: Response): Promise<{ ok: boolean; data: Record<string, any> }> {
-    const contentType = res.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const data = await res.json();
-      return { ok: res.ok, data };
-    }
-    return {
-      ok: false,
-      data: {
-        error: `Server mengembalikan respons non-JSON (HTTP ${res.status}). Pastikan vercel.json dan api/index.ts sudah ter-deploy di Vercel.`,
-      },
-    };
-  }
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -57,7 +50,7 @@ export function LoginView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
-      const { ok, data } = await readApiResponse(res);
+      const { ok, data } = await readApiJson<{ token: string; user: AuthUser }>(res);
       if (!ok) {
         setError(data.error || 'Gagal masuk. Periksa username dan kata sandi.');
         return;
@@ -80,7 +73,7 @@ export function LoginView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: setupPassword }),
       });
-      const { ok, data } = await readApiResponse(res);
+      const { ok, data } = await readApiJson<{ token: string; user: AuthUser }>(res);
       if (!ok) {
         setError(data.error || 'Gagal menyimpan kata sandi admin.');
         return;
@@ -102,7 +95,7 @@ export function LoginView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ role }),
       });
-      const { ok, data } = await readApiResponse(res);
+      const { ok, data } = await readApiJson<{ token: string; user: AuthUser }>(res);
       if (!ok) {
         setError(data.error || 'Gagal membuka sesi peran.');
         return;
@@ -189,12 +182,23 @@ export function LoginView({
               </p>
             </div>
 
-            {error && (
+            {(error || serverError) && (
               <div
                 role="alert"
-                className="rounded-2xl border border-[#DC2626]/30 bg-[#DC2626]/10 px-4 py-3 text-sm text-[#DC2626]"
+                className="rounded-2xl border border-[#DC2626]/30 bg-[#DC2626]/10 px-4 py-3 text-sm text-[#DC2626] space-y-2"
               >
-                {error}
+                <p>{error || serverError}</p>
+                {serverError && (
+                  <button
+                    type="button"
+                    disabled={checkingServer}
+                    onClick={onRetryConnection}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold underline disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${checkingServer ? 'animate-spin' : ''}`} />
+                    <span>{checkingServer ? 'Memeriksa server...' : 'Periksa Ulang Koneksi Server'}</span>
+                  </button>
+                )}
               </div>
             )}
 

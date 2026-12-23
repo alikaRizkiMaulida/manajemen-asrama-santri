@@ -7,13 +7,6 @@
 -- Aktifkan ekstensi jika diperlukan
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
--- Hapus tabel lama (urut berdasarkan ketergantungan FK) - opsional untuk reset bersih
--- DROP TABLE IF EXISTS log_kebersihan_disiplin CASCADE;
--- DROP TABLE IF EXISTS perizinan_asrama CASCADE;
--- DROP TABLE IF EXISTS santri CASCADE;
--- DROP TABLE IF EXISTS kamar_asrama CASCADE;
--- DROP TABLE IF EXISTS users CASCADE;
-
 -- 1. Tabel users
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
@@ -60,6 +53,9 @@ CREATE TABLE IF NOT EXISTS santri (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE santri ADD COLUMN IF NOT EXISTS kamar_id INTEGER REFERENCES kamar_asrama(id) ON DELETE SET NULL;
+ALTER TABLE santri ADD COLUMN IF NOT EXISTS status_keberadaan VARCHAR(20) NOT NULL DEFAULT 'di_asrama';
+
 -- 4. Tabel perizinan_asrama
 CREATE TABLE IF NOT EXISTS perizinan_asrama (
   id SERIAL PRIMARY KEY,
@@ -67,9 +63,9 @@ CREATE TABLE IF NOT EXISTS perizinan_asrama (
   jenis_izin VARCHAR(24) NOT NULL
     CHECK (jenis_izin IN ('keluar_sebentar', 'pulang_menginap', 'berobat')),
   alasan TEXT NOT NULL,
-  tanggal_keluar TIMESTAMP NOT NULL,
-  batas_kembali TIMESTAMP NOT NULL,
-  tanggal_kembali_aktual TIMESTAMP NULL,
+  tanggal_keluar TIMESTAMPTZ NOT NULL,
+  batas_kembali TIMESTAMPTZ NOT NULL,
+  tanggal_kembali_aktual TIMESTAMPTZ NULL,
   status_izin VARCHAR(20) NOT NULL DEFAULT 'menunggu'
     CHECK (status_izin IN ('menunggu', 'disetujui', 'selesai', 'terlambat', 'ditolak')),
   disetujui_oleh INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -96,6 +92,9 @@ CREATE TABLE IF NOT EXISTS log_kebersihan_disiplin (
 CREATE INDEX IF NOT EXISTS idx_kamar_kategori ON kamar_asrama(kategori);
 CREATE INDEX IF NOT EXISTS idx_kamar_musyrif ON kamar_asrama(musyrif_id);
 CREATE INDEX IF NOT EXISTS idx_kamar_skor ON kamar_asrama(skor_kebersihan_terakhir DESC);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON user_sessions(expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_santri_kamar ON santri(kamar_id);
 CREATE INDEX IF NOT EXISTS idx_santri_wali_user ON santri(wali_user_id);
