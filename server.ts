@@ -772,8 +772,16 @@ async function startServer() {
     res.json({ token, user: sanitizeUser(user) });
   });
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     res.json({ user: sanitizeUser(req.user!) });
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    res.json({ ok: true });
   });
 
   // ==================== KAMAR ASRAMA ====================

@@ -34,7 +34,16 @@ CREATE TABLE IF NOT EXISTS kamar_asrama (
   musyrif_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
   skor_kebersihan_terakhir INTEGER NOT NULL DEFAULT 80 CHECK (skor_kebersihan_terakhir BETWEEN 0 AND 100),
   status_kamar VARCHAR(20) NOT NULL DEFAULT 'aktif' CHECK (status_kamar IN ('aktif', 'perbaikan')),
+  jadwal_piket JSONB NOT NULL DEFAULT '[]'::jsonb,
   UNIQUE (nama_gedung, nomor_kamar)
+);
+
+-- Tabel sesi autentikasi lintas instance serverless
+CREATE TABLE IF NOT EXISTS user_sessions (
+  token_hash VARCHAR(64) PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 3. Tabel santri

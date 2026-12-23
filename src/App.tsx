@@ -181,6 +181,14 @@ export default function App() {
   }
 
   function handleLogout() {
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {
+        // Ignore network error during logout cleanup
+      });
+    }
     setToken(null);
     setUser(null);
     setActiveTab('dashboard');

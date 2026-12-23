@@ -33,6 +33,20 @@ export function LoginView({
   const [error, setError] = useState('');
   const [imgFailed, setImgFailed] = useState(false);
 
+  async function readApiResponse(res: Response): Promise<{ ok: boolean; data: Record<string, any> }> {
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      const data = await res.json();
+      return { ok: res.ok, data };
+    }
+    return {
+      ok: false,
+      data: {
+        error: `Server mengembalikan respons non-JSON (HTTP ${res.status}). Pastikan vercel.json dan api/index.ts sudah ter-deploy di Vercel.`,
+      },
+    };
+  }
+
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setError('');
@@ -43,14 +57,14 @@ export function LoginView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiResponse(res);
+      if (!ok) {
         setError(data.error || 'Gagal masuk. Periksa username dan kata sandi.');
         return;
       }
       onAuthSuccess(data.token, data.user);
     } catch {
-      setError('Tidak dapat terhubung ke server.');
+      setError('Gagal menghubungi endpoint /api/auth/login. Periksa koneksi jaringan atau status deploy Vercel.');
     } finally {
       setLoading(false);
     }
@@ -66,14 +80,14 @@ export function LoginView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: setupPassword }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiResponse(res);
+      if (!ok) {
         setError(data.error || 'Gagal menyimpan kata sandi admin.');
         return;
       }
       onAuthSuccess(data.token, data.user);
     } catch {
-      setError('Tidak dapat terhubung ke server.');
+      setError('Gagal menghubungi endpoint /api/auth/setup-admin.');
     } finally {
       setLoading(false);
     }
@@ -88,14 +102,14 @@ export function LoginView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ role }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiResponse(res);
+      if (!ok) {
         setError(data.error || 'Gagal membuka sesi peran.');
         return;
       }
       onAuthSuccess(data.token, data.user);
     } catch {
-      setError('Tidak dapat terhubung ke server.');
+      setError('Gagal menghubungi endpoint /api/auth/demo-session. Pastikan deploy Vercel sudah diperbarui.');
     } finally {
       setLoading(false);
     }
