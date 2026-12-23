@@ -1,0 +1,6 @@
+{
+  "name": "Asrama Ulul Albab",
+  "description": "Sistem Manajemen Asrama Santri TPQ dan Pesantren Ulul Albab (Yayasan Adrikma Ulul Albab, Cileungsi - Bogor) untuk pengelolaan kamar, kapasitas, jadwal piket kebersihan, perizinan keluar/pulang, dan kedisiplinan santri.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
