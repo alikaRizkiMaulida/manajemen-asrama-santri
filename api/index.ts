@@ -465,10 +465,10 @@ app.disable('x-powered-by');
 app.use((req, _res, next) => {
   try {
     const parsed = new URL(req.url || '/', 'http://localhost');
-    const routeParam = parsed.searchParams.get('__route');
-    if (routeParam !== null) {
+    const routeParams = parsed.searchParams.getAll('__route');
+    if (routeParams.length > 0) {
       parsed.searchParams.delete('__route');
-      const cleanedSubpath = routeParam.replace(/^\/+/, '');
+      const cleanedSubpath = routeParams.join('/').replace(/^\/+/, '');
       const qs = parsed.searchParams.toString();
       req.url = `/api${cleanedSubpath ? `/${cleanedSubpath}` : ''}${qs ? `?${qs}` : ''}`;
     } else if (parsed.pathname === '/index' || parsed.pathname === '/') {
